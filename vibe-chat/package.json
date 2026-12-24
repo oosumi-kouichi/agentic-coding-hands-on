@@ -1,0 +1,32 @@
+{
+  "name": "vibe-chat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "リアルタイムコラボレーションハブ Vibe Chat",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && node server/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.4",
+    "@fontsource/dela-gothic-one": "^5.3.1",
+    "@fontsource/zen-kaku-gothic-new": "^5.3.2",
+    "codemirror": "^6.0.2",
+    "dompurify": "^3.5.2",
+    "esbuild": "^0.28.2",
+    "lucide": "^1.96.0",
+    "marked": "^18.4.4",
+    "preact": "^11.3.0",
+    "ws": "^8.23.4",
+    "y-codemirror.next": "^0.3.6",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
+  }
+}
