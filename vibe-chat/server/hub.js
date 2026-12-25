@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID, randomBytes, randomInt } from 'node:crypto';
 import { CHEERS, FLOW_MODES } from '../shared/flow.js';
+import { DM_MAX, cleanName, mentionPattern, nameError } from '../shared/name.js';
 import { homeSpot, zoneAt } from '../shared/plaza.js';
 import { DocRooms } from './docs.js';
 
@@ -21,6 +22,8 @@ export class Hub {
     this.viewers = new Map(); // fileId -> Set<conn>
     this.spots = new Map(); // userId -> 広場での位置（保存しない）
     this.docs = new DocRooms(store, (docId) => this.broadcastDoc(docId));
+    // 宛先を記録していない古いメッセージを補う（改名後も宛先がわかるように）
+    for (const list of Object.values(this.db.messages)) for (const m of list) m.mentions ??= this.findMentions(m.text);
     store.beforeFlush = () => this.docs.persistAll();
     this.flowTimer = setInterval(() => this.expireFlows(), 2000);
   }
@@ -81,8 +84,9 @@ export class Hub {
     return { ...rest, presence: this.presence(u.id) };
   }
 
+  /** 削除済みの返信も「削除されました」と表示するため含める */
   replies(channelId, rootId) {
-    return this.list(channelId).filter((m) => m.parentId === rootId && !m.deleted);
+    return this.list(channelId).filter((m) => m.parentId === rootId);
   }
 
   view(m) {
@@ -90,26 +94,39 @@ export class Hub {
     const out = { ...rest, files: (fileIds || []).map((id) => this.db.files[id]).filter(Boolean) };
     if (!m.parentId) {
       const r = this.replies(m.channelId, m.id);
-      if (r.length) out.thread = { count: r.length, lastTs: r.at(-1).ts, users: [...new Set(r.map((x) => x.userId))] };
+      const live = r.filter((x) => !x.deleted);
+      if (r.length) out.thread = { count: live.length, lastTs: (live.at(-1) || r.at(-1)).ts, users: [...new Set(live.map((x) => x.userId))] };
     }
     return out;
   }
 
-  mentions(userId, text) {
-    const name = this.db.users[userId].name;
-    // 「@田中」が「@田中太郎」宛てに反応しないよう、最長一致する名前で判定する
-    const names = Object.values(this.db.users).map((u) => u.name).filter((n) => n.length > name.length && n.startsWith(name));
-    for (let i = text.indexOf(`@${name}`); i >= 0; i = text.indexOf(`@${name}`, i + 1)) {
-      if (!names.some((n) => text.startsWith(`@${n}`, i))) return true;
-    }
-    return false;
+  /**
+   * 本文中のメンションを [書かれている名前, userId] の組で返す。
+   * 投稿時に宛先を固定しておくことで、改名しても、空いた名前を別の人が使っても宛先が変わらない。
+   */
+  findMentions(text, prev = []) {
+    if (!text?.includes('@')) return [];
+    const ids = new Map([...Object.values(this.db.users).map((u) => [u.name, u.id]), ...prev]);
+    if (!ids.size) return [];
+    const found = new Set([...text.matchAll(mentionPattern(ids.keys()))].map((x) => x[1]));
+    return [...found].map((name) => [name, ids.get(name)]);
+  }
+
+  /** 表示名として使えるかを確かめ、整えた名前を返す */
+  needName(raw, userId) {
+    const name = cleanName(raw);
+    const error = nameError(name);
+    if (error) fail(error);
+    const key = name.toLowerCase();
+    if (Object.values(this.db.users).some((u) => u.id !== userId && cleanName(u.name).toLowerCase() === key)) fail('その名前はすでに使われています');
+    return name;
   }
 
   /** このメッセージをユーザーに知らせるべきか（未読数・通知の判定） */
   relevance(userId, m) {
     if (m.userId === userId || m.deleted) return { notify: false, mention: false };
     const isDm = this.db.channels[m.channelId].type === 'dm';
-    const mention = isDm || this.mentions(userId, m.text);
+    const mention = isDm || m.mentions.some(([, id]) => id === userId);
     let notify = true;
     if (m.parentId && !mention) {
       notify = this.list(m.channelId).some((x) => x.userId === userId && (x.id === m.parentId || x.parentId === m.parentId));
@@ -173,7 +190,7 @@ export class Hub {
 
   postMessage(userId, channelId, { text = '', parentId = null, fileIds = [], docId = null, roulette = null }) {
     if (!this.canAccess(userId, channelId)) return null;
-    const m = { id: randomUUID(), channelId, userId, text, ts: this.store.now(), parentId, fileIds, docId, roulette, reactions: {} };
+    const m = { id: randomUUID(), channelId, userId, text, ts: this.store.now(), parentId, fileIds, docId, roulette, reactions: {}, mentions: this.findMentions(text) };
     this.list(channelId).push(m);
     (this.db.reads[userId] ??= {})[channelId] = m.ts;
     this.store.save();
@@ -291,10 +308,8 @@ const handlers = {
   ping() {},
 
   join(conn, p) {
-    const name = str(p.name, 24).replace(/\s+/g, ' ');
-    if (!name) fail('名前を入力してください');
+    const name = this.needName(p.name);
     const users = Object.values(this.db.users);
-    if (users.some((u) => u.name.toLowerCase() === name.toLowerCase())) fail('その名前はすでに使われています');
     const user = {
       id: randomUUID(),
       token: randomBytes(24).toString('base64url'),
@@ -321,7 +336,13 @@ const handlers = {
     this.broadcastUser(conn.userId);
   },
 
-  // ---- ステータス / フロー ----
+  // ---- 名前 / ステータス / フロー ----
+  rename(conn, p) {
+    this.db.users[conn.userId].name = this.needName(p.name, conn.userId);
+    this.store.save();
+    this.broadcastUser(conn.userId);
+  },
+
   status(conn, p) {
     const text = str(p.text, 60);
     const emoji = str(p.emoji, 16);
@@ -388,8 +409,11 @@ const handlers = {
   },
 
   dm(conn, p) {
-    if (!Object.hasOwn(this.db.users, p.userId) || p.userId === conn.userId) fail('相手が見つかりません');
-    const members = [conn.userId, p.userId].sort();
+    // userId なら 1 対 1、userIds なら複数人。同じ顔ぶれの DM は 1 つにまとめる
+    const others = [...new Set(Array.isArray(p.userIds) ? p.userIds : [p.userId])];
+    if (!others.length || others.some((id) => typeof id !== 'string' || !Object.hasOwn(this.db.users, id) || id === conn.userId)) fail('相手が見つかりません');
+    if (others.length + 1 > DM_MAX) fail(`DM は自分を含めて${DM_MAX}人までです`);
+    const members = [conn.userId, ...others].sort();
     const id = `dm_${members.join('_')}`;
     if (!this.db.channels[id]) {
       this.db.channels[id] = { id, type: 'dm', name: '', topic: '', members, createdAt: Date.now() };
@@ -403,9 +427,7 @@ const handlers = {
   history(conn, p) {
     this.need(conn, p.channelId);
     const before = Number(p.before) || Infinity;
-    const roots = this.list(p.channelId).filter(
-      (m) => !m.parentId && m.ts < before && (!m.deleted || this.replies(p.channelId, m.id).length),
-    );
+    const roots = this.list(p.channelId).filter((m) => !m.parentId && m.ts < before);
     return { messages: roots.slice(-PAGE).map((m) => this.view(m)), hasMore: roots.length > PAGE };
   },
 
@@ -424,6 +446,7 @@ const handlers = {
   edit(conn, p) {
     const m = this.ownMessage(conn, p);
     m.text = str(p.text, 8000) || fail('メッセージが空です');
+    m.mentions = this.findMentions(m.text, m.mentions);
     m.editedAt = Date.now();
     this.store.save();
     this.updated(m);
@@ -435,7 +458,7 @@ const handlers = {
       delete this.db.files[id];
       fs.rm(path.join(this.store.uploadDir, id), { force: true }, () => {});
     }
-    Object.assign(m, { deleted: true, text: '', fileIds: [], docId: null, roulette: null, reactions: {} });
+    Object.assign(m, { deleted: true, text: '', fileIds: [], docId: null, roulette: null, reactions: {}, mentions: [] });
     this.store.save();
     this.updated(m);
     const root = m.parentId && this.list(m.channelId).find((x) => x.id === m.parentId);

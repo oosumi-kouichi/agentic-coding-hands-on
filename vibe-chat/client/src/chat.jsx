@@ -1,8 +1,9 @@
 // メッセージ一覧・入力欄・スレッド
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { S, set, call, me, toast, uploadFiles, openThread, openDoc, createDoc, loadOlder, setFlow } from './store.js';
+import { S, set, call, me, toast, uploadFiles, openThread, toggleThread, openDoc, createDoc, loadOlder, setFlow } from './store.js';
 import { Icon } from './icons.jsx';
 import { emit, request } from './net.js';
+import { NAME_MAX, countChars } from '../../shared/name.js';
 import { CheerButton, Roulette } from './fun.jsx';
 import { Avatar, Avatars, Markdown, fmtDay, fmtSize, fmtTime, fileUrl, isIme } from './ui.jsx';
 
@@ -88,7 +89,10 @@ function Message({ m, compact, inThread }) {
     call('react', { channelId: m.channelId, id: m.id, emoji });
   };
   const remove = () => confirm('このメッセージを削除しますか？添付ファイルも削除されます。') && call('delete', { channelId: m.channelId, id: m.id });
+  const open = !inThread && !!m.thread && !!S.expanded[m.id];
+  const repliesId = `replies-${m.id}`;
   return (
+    <>
     <article class={`msg${compact ? ' compact' : ''}`} onMouseLeave={() => setPicker(false)}>
       <div class="msg-side">{compact ? <time>{fmtTime(m.ts)}</time> : <Avatar user={user} />}</div>
       <div class="msg-main">
@@ -105,7 +109,7 @@ function Message({ m, compact, inThread }) {
         ) : (
           m.text && (
             <div class="msg-text">
-              <Markdown text={m.text} mentions />
+              <Markdown text={m.text} mentions={m.mentions} />
               {m.editedAt && <small class="muted">（編集済み）</small>}
             </div>
           )
@@ -123,7 +127,8 @@ function Message({ m, compact, inThread }) {
           </div>
         )}
         {m.thread && !inThread && (
-          <button class="thread-link" onClick={() => openThread(m.id)}>
+          <button class={`thread-link${open ? ' open' : ''}`} aria-expanded={open} aria-controls={open ? repliesId : undefined} title={open ? 'スレッドを折りたたむ' : 'スレッドを開く'} onClick={() => toggleThread(m.id, m.channelId)}>
+            <Icon name="chevron" size={16} />
             <Avatars ids={m.thread.users} size={20} />
             <b>{m.thread.count}件の返信</b>
             <small>最終 {fmtTime(m.thread.lastTs)}</small>
@@ -145,6 +150,13 @@ function Message({ m, compact, inThread }) {
         </div>
       )}
     </article>
+    {open && (
+      <div class="thread-replies" id={repliesId}>
+        {S.threads[m.id]?.map((r) => <Message key={r.id} m={r} inThread />)}
+        {!m.deleted && <button class="tool" onClick={() => openThread(m.id)}><Icon name="thread" size={16} /> スレッドに返信</button>}
+      </div>
+    )}
+    </>
   );
 }
 
@@ -179,7 +191,13 @@ export function MessageList({ list, channelId, parentId, hasMore, empty, childre
   };
 
   return (
-    <div class="messages" ref={ref} onScroll={onScroll}>
+    <div
+      class="messages"
+      ref={ref}
+      onScroll={onScroll}
+      // スレッドの開閉では最下部へ飛ばさず、押した場所を見せ続ける
+      onClickCapture={(e) => e.target.closest('.thread-link') && (state.current.stick = false)}
+    >
       <div class="messages-in">
         {children}
         {list?.length === 0 && !uploads.length && empty}
@@ -242,7 +260,7 @@ export function Composer({ channelId, parentId, placeholder }) {
     const pos = e.target.selectionStart;
     const at = v.lastIndexOf('@', pos - 1);
     const q = at >= 0 ? v.slice(at + 1, pos) : null;
-    if (q === null || q.includes('\n') || q.length > 24) return setPick(null);
+    if (q === null || q.includes('\n') || countChars(q) > NAME_MAX) return setPick(null);
     const items = Object.values(S.users).filter((u) => u.id !== S.me && u.name.toLowerCase().includes(q.toLowerCase())).slice(0, 6);
     setPick(items.length ? { from: at, items, index: 0 } : null);
   };
@@ -410,7 +428,7 @@ export function ThreadPanel({ id, channelId }) {
       <MessageList list={list} channelId={channelId} parentId={id}>
         {root && <div class="thread-root"><Message m={root} inThread /></div>}
       </MessageList>
-      <Composer key={id} channelId={channelId} parentId={id} placeholder="スレッドに返信" />
+      {root?.deleted ? <p class="muted pad">元のメッセージが削除されたため、返信できません。</p> : <Composer key={id} channelId={channelId} parentId={id} placeholder="スレッドに返信" />}
     </DropZone>
   );
 }

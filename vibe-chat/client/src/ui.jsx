@@ -5,6 +5,7 @@ import DOMPurify from 'dompurify';
 import { S, set } from './store.js';
 import { Icon } from './icons.jsx';
 import { FLOW_MODES, flowLabel } from '../../shared/flow.js';
+import { NAME_MAX, cleanName, countChars, mentionPattern } from '../../shared/name.js';
 
 marked.setOptions({ gfm: true, breaks: true });
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
@@ -16,16 +17,17 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
 // class / id / style を許すとチャット本文からアプリの見た目を偽装できてしまう
 const PURIFY = { FORBID_ATTR: ['style', 'class', 'id'], FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select'] };
 
-export function Markdown({ text, mentions }) {
+/** mentions: [本文に書かれている名前, userId] の組。改名していれば今の名前で表示する */
+export function Markdown({ text, mentions = [] }) {
   const ref = useRef();
   const html = useMemo(() => DOMPurify.sanitize(marked.parse(text), PURIFY), [text]);
-  const names = mentions ? Object.values(S.users).map((u) => u.name).sort((a, b) => b.length - a.length) : [];
-  const key = names.join('\n');
+  const people = new Map(mentions.filter(([, id]) => S.users[id]).map(([name, id]) => [name, S.users[id]]));
+  const key = JSON.stringify([...people].map(([name, u]) => [name, u.id, u.name]));
   useEffect(() => {
     const root = ref.current;
     root.innerHTML = html;
-    if (!mentions || !text.includes('@') || !names.length) return;
-    const re = new RegExp(`@(${names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'g');
+    if (!people.size) return;
+    const re = mentionPattern(people.keys());
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const nodes = [];
     while (walker.nextNode()) if (!walker.currentNode.parentElement.closest('code, a')) nodes.push(walker.currentNode);
@@ -36,8 +38,9 @@ export function Markdown({ text, mentions }) {
         ...parts.map((p, i) => {
           if (i % 2 === 0) return p;
           const el = document.createElement('span');
-          el.className = `mention${p === S.users[S.me].name ? ' me' : ''}`;
-          el.textContent = `@${p}`;
+          const user = people.get(p);
+          el.className = `mention${user.id === S.me ? ' me' : ''}`;
+          el.textContent = `@${user.name}`;
           return el;
         }),
       );
@@ -55,6 +58,18 @@ export function Avatar({ user, size = 36, dot }) {
     </span>
   );
 }
+
+/** 表示名の入力欄。maxLength は絵文字を複数文字と数えるので使わず、サーバーと同じ数え方で残りを見せる */
+export function NameField({ value, onInput, ...rest }) {
+  const n = countChars(cleanName(value));
+  return (
+    <label class="field">
+      <span class="field-head">表示名 <small class={n > NAME_MAX ? 'over' : ''}>{n}/{NAME_MAX}</small></span>
+      <input {...rest} value={value} aria-invalid={n > NAME_MAX} onInput={(e) => onInput(e.target.value)} />
+    </label>
+  );
+}
+
 export const PRESENCE = { online: 'オンライン', away: '離席中', offline: 'オフライン' };
 
 export const Avatars = ({ ids, size = 22 }) => (

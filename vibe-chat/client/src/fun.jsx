@@ -145,6 +145,7 @@ export function Roulette({ m }) {
     };
   }, []);
   const win = options[winner];
+  const winName = S.users[win.userId]?.name || win.label; // 改名後は今の名前で出す
   const again = () =>
     call('roulette', { channelId: m.channelId, parentId: m.parentId, title, ...(win.userId ? { members: options.map((o) => o.userId) } : { options: options.map((o) => o.label) }) });
   return (
@@ -174,7 +175,7 @@ export function Roulette({ m }) {
       <div class="roulette-body">
         <small>{title}</small>
         <p class="winner" aria-live="polite">
-          {spinning ? <span class="wait">{win.userId ? 'だれだ…？' : 'どれだ…？'}</span> : <>{win.userId && <Avatar user={S.users[win.userId]} size={34} />}{win.label}</>}
+          {spinning ? <span class="wait">{win.userId ? 'だれだ…？' : 'どれだ…？'}</span> : <>{win.userId && <Avatar user={S.users[win.userId]} size={34} />}{winName}</>}
         </p>
         <button class="btn small" disabled={spinning} onClick={again}>もう一度まわす</button>
       </div>

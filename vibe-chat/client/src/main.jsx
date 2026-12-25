@@ -2,15 +2,16 @@ import { render as mount } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import './fonts.css';
 import './style.css';
-import { S, start, useStore, set, call, me, join, resume, logout, knownUsers, channelInfo, openChannel, openDm, openDoc, dismiss, muted } from './store.js';
+import { S, start, useStore, set, call, me, join, resume, logout, knownUsers, channelInfo, isGroupDm, openChannel, openDm, openDoc, dismiss, muted } from './store.js';
 import { emit } from './net.js';
-import { Avatar, Avatars, FlowChip, Markdown, Modal, PRESENCE, fileUrl, flowTime, fmtSize, fmtTime, isIme, useTick } from './ui.jsx';
+import { Avatar, Avatars, FlowChip, Markdown, Modal, NameField, PRESENCE, fileUrl, flowTime, fmtSize, fmtTime, isIme, useTick } from './ui.jsx';
 import { Cheers, RouletteModal } from './fun.jsx';
 import { Composer, DropZone, MessageList, ThreadPanel } from './chat.jsx';
 import { DocPanel } from './doc.jsx';
 import { Icon } from './icons.jsx';
 import { isDark, toggleTheme } from './theme.js';
 import { FLOW_MODES, flowLabel } from '../../shared/flow.js';
+import { DM_MAX, cleanName, nameError } from '../../shared/name.js';
 import { FlowBoard, FlowModal, StatusModal } from './flow.jsx';
 
 const AVATARS = ['🦊', '🐼', '🐸', '🦉', '🐙', '🦄', '🐯', '🐧', '🦖', '🐝', '🌵', '🍄'];
@@ -61,10 +62,7 @@ function Login() {
             <p class="or">または新しいメンバーとして参加</p>
           </div>
         )}
-        <label class="field">
-          表示名
-          <input value={name} maxLength={24} autofocus placeholder="例: 山田" onInput={(e) => (setName(e.target.value), setError(''))} />
-        </label>
+        <NameField value={name} autofocus placeholder="例: 山田" onInput={(v) => (setName(v), setError(''))} />
         <div class="field">
           アイコン
           <div class="emoji-row">
@@ -72,19 +70,19 @@ function Login() {
           </div>
         </div>
         {error && <p class="error" role="alert">{error}</p>}
-        <button class="btn primary big" disabled={!name.trim() || !S.connected}>参加する</button>
+        <button class="btn primary big" disabled={!!nameError(cleanName(name)) || !S.connected}>参加する</button>
       </form>
     </div>
   );
 }
 
 function ChannelRow({ ch }) {
-  const { name, icon, peer } = channelInfo(ch);
+  const { name, peers } = channelInfo(ch);
   const unread = S.unread[ch.id];
   const on = S.view === 'chat' && S.current === ch.id;
   return (
     <button class={`nav${on ? ' on' : ''}${unread ? ' unread' : ''}`} onClick={() => openChannel(ch.id)}>
-      {peer ? <Avatar user={peer} size={24} dot /> : <span class="nav-icon"><Icon name={ch.type === 'private' ? 'lock' : 'hash'} /></span>}
+      {peers ? <Avatars ids={peers.map((u) => u.id)} size={24} /> : <span class="nav-icon"><Icon name={ch.type === 'private' ? 'lock' : 'hash'} /></span>}
       <span class="nav-name">{name}</span>
       {unread && <span class={`badge${unread.mention && !muted() ? ' hot' : ''}`}>{unread.mention || unread.count}</span>}
     </button>
@@ -95,7 +93,8 @@ function Sidebar() {
   const mine = me();
   const channels = Object.values(S.channels);
   const groups = channels.filter((c) => c.type !== 'dm').sort((a, b) => a.createdAt - b.createdAt);
-  const dms = channels.filter((c) => c.type === 'dm');
+  const dms = channels.filter((c) => c.type === 'dm' && !isGroupDm(c));
+  const groupDms = channels.filter(isGroupDm).sort((a, b) => a.createdAt - b.createdAt);
   const rank = { online: 0, away: 1, offline: 2 };
   const others = Object.values(S.users).filter((u) => u.id !== S.me).sort((a, b) => rank[a.presence] - rank[b.presence] || a.name.localeCompare(b.name, 'ja'));
   const dmOf = (id) => dms.find((c) => c.members.includes(id));
@@ -108,6 +107,8 @@ function Sidebar() {
       <div class="nav-scroll">
         <h3>グループ <button class="icon" onClick={() => set({ modal: { type: 'group' } })} aria-label="グループを作成" title="グループを作成"><Icon name="plus" size={16} /></button></h3>
         {groups.map((c) => <ChannelRow key={c.id} ch={c} />)}
+        <h3>グループ DM <button class="icon" onClick={() => set({ modal: { type: 'dm' } })} aria-label="グループ DM を始める" title="グループ DM を始める"><Icon name="plus" size={16} /></button></h3>
+        {groupDms.map((c) => <ChannelRow key={c.id} ch={c} />)}
         <h3>メンバー（DM）</h3>
         {others.length === 0 && <p class="muted pad">別のタブでこのページを開くと、別メンバーとして参加して試せます。</p>}
         {others.map((u) => {
@@ -132,7 +133,7 @@ function Sidebar() {
         </button>
         <div class="me-row">
           <Avatar user={mine} size={34} dot />
-          <button class="me-name" onClick={() => set({ modal: { type: 'status' } })} title="カスタムステータスを設定">
+          <button class="me-name" onClick={() => set({ modal: { type: 'status' } })} title="名前とステータスを変更">
             <b>{mine.name}</b>
             <small>{mine.status ? `${mine.status.emoji} ${mine.status.text}` : 'ステータスを設定'}</small>
           </button>
@@ -149,20 +150,22 @@ function Sidebar() {
 
 function Chat({ menu }) {
   const ch = S.channels[S.current];
-  const { name, icon, peer } = channelInfo(ch);
+  const { name, icon, peer, peers } = channelInfo(ch);
+  const mutedPeers = (peers || []).filter((u) => u.flow?.mute);
   const box = S.messages[ch.id];
-  const label = peer ? `${name} さん` : `${icon === '#' ? '#' : ''}${name}`;
+  const label = peers ? peers.map((u) => `${u.name} さん`).join('、') : `${icon === '#' ? '#' : ''}${name}`;
   const shelf = S.panel?.type === 'shelf';
   return (
     <DropZone key={ch.id} channelId={ch.id} label={label} class="main">
       <header class="bar">
         {menu}
-        {peer ? <Avatar user={peer} size={30} dot /> : <span class="bar-icon"><Icon name={ch.type === 'private' ? 'lock' : 'hash'} /></span>}
+        {peer ? <Avatar user={peer} size={30} dot /> : <span class="bar-icon"><Icon name={peers ? 'users' : ch.type === 'private' ? 'lock' : 'hash'} /></span>}
         <h1>{name}</h1>
         <span class="sub">
-          {peer ? (peer.flow ? <FlowChip flow={peer.flow} /> : peer.status ? `${peer.status.emoji} ${peer.status.text}` : PRESENCE[peer.presence]) : ch.topic}
+          {peer ? (peer.flow ? <FlowChip flow={peer.flow} /> : peer.status ? `${peer.status.emoji} ${peer.status.text}` : PRESENCE[peer.presence]) : peers ? `${ch.members.length}人のグループ DM` : ch.topic}
         </span>
         <span class="grow" />
+        {peers && !peer && <Avatars ids={ch.members} size={22} />}
         {ch.type === 'private' && (
           <button class="tool" onClick={() => set({ modal: { type: 'members', channelId: ch.id } })}><Avatars ids={ch.members} size={22} /> メンバー</button>
         )}
@@ -174,7 +177,7 @@ function Chat({ menu }) {
         hasMore={box?.hasMore}
         empty={
           <div class="empty">
-            <h2>{peer ? `${name} さんとの会話を始めましょう` : `${label} へようこそ`}</h2>
+            <h2>{peers ? `${label}との会話を始めましょう` : `${label} へようこそ`}</h2>
             <p>メッセージを送るほか、こんなこともできます。</p>
             <ul>
               <li>ファイルをこの画面にドラッグ＆ドロップして共有</li>
@@ -186,7 +189,7 @@ function Chat({ menu }) {
         }
       />
       <Cheers channelId={ch.id} />
-      {peer?.flow?.mute && <p class="mute-note"><Icon name="mute" size={15} /> {name} さんは通知をオフにしています。メッセージは届きますが、通知されるのは解除後です。</p>}
+      {mutedPeers.length > 0 && <p class="mute-note"><Icon name="mute" size={15} /> {mutedPeers.map((u) => `${u.name} さん`).join('、')}は通知をオフにしています。メッセージは届きますが、通知されるのは解除後です。</p>}
       <Composer key={ch.id} channelId={ch.id} placeholder={`${label} へメッセージ`} />
     </DropZone>
   );
@@ -264,14 +267,14 @@ function FileModal({ file }) {
   );
 }
 
-function PickMembers({ exclude, value, onChange }) {
+function PickMembers({ exclude, value, onChange, max = Infinity }) {
   const list = Object.values(S.users).filter((u) => !exclude.includes(u.id));
   if (!list.length) return <p class="muted">追加できるメンバーがいません</p>;
   return (
     <div class="pick-members">
       {list.map((u) => (
         <label class="check" key={u.id}>
-          <input type="checkbox" checked={value.includes(u.id)} onChange={(e) => onChange(e.target.checked ? [...value, u.id] : value.filter((x) => x !== u.id))} />
+          <input type="checkbox" checked={value.includes(u.id)} disabled={!value.includes(u.id) && value.length >= max} onChange={(e) => onChange(e.target.checked ? [...value, u.id] : value.filter((x) => x !== u.id))} />
           <Avatar user={u} size={24} /> {u.name}
         </label>
       ))}
@@ -298,6 +301,19 @@ function GroupModal() {
       <label class="check"><input type="checkbox" checked={priv} onChange={(e) => setPriv(e.target.checked)} /> <Icon name="lock" size={15} /> 選んだメンバーだけの非公開グループにする</label>
       {priv && <PickMembers exclude={[S.me]} value={members} onChange={setMembers} />}
       <footer><span class="grow" /><button class="btn primary" disabled={!name.trim()} onClick={create}>作成する</button></footer>
+    </Modal>
+  );
+}
+
+function DmModal() {
+  const [members, setMembers] = useState([]);
+  const max = DM_MAX - 1;
+  const start = async () => (await openDm(...members)) && set({ modal: null });
+  return (
+    <Modal title="グループ DM を始める">
+      <p class="note">自分を含めて{DM_MAX}人まで参加できます。相手を{max}人選んでください。</p>
+      <PickMembers exclude={[S.me]} value={members} onChange={setMembers} max={max} />
+      <footer><span class="grow" /><button class="btn primary" disabled={members.length !== max} onClick={start}>始める</button></footer>
     </Modal>
   );
 }
@@ -333,7 +349,7 @@ const MissedModal = ({ items }) => (
   </Modal>
 );
 
-const MODALS = { flow: FlowModal, status: StatusModal, group: GroupModal, members: MembersModal, file: FileModal, missed: MissedModal, roulette: RouletteModal };
+const MODALS = { flow: FlowModal, status: StatusModal, group: GroupModal, dm: DmModal, members: MembersModal, file: FileModal, missed: MissedModal, roulette: RouletteModal };
 
 function App() {
   useStore();

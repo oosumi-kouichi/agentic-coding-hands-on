@@ -107,6 +107,9 @@ export function DocPanel({ id }) {
     };
   }, [id]);
 
+  // 開いている間に改名したら、ほかの人に見えるカーソルの名前も変える
+  useEffect(() => session.current.setUser(), [me().name]);
+
   // 初回と再接続のたびに同期する
   useEffect(() => {
     let live = true;

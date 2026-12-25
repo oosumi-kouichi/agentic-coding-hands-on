@@ -15,6 +15,7 @@ export const S = {
   flowLog: [],
   messages: {}, // channelId -> { list, hasMore }
   threads: {}, // rootId -> 返信一覧
+  expanded: {}, // 一覧の中で開いているスレッド rootId -> channelId
   uploads: {},
   typing: {},
   viewers: {},
@@ -67,10 +68,12 @@ const saveKnown = (list) => localStorage.setItem('vibe:known', JSON.stringify(li
 // ---- 参照 ----
 export const me = () => S.users[S.me];
 export const muted = () => !!me()?.flow?.mute;
+export const isGroupDm = (ch) => ch.type === 'dm' && ch.members.length > 2;
 export const channelInfo = (ch) => {
   if (ch.type !== 'dm') return { name: ch.name, icon: ch.type === 'private' ? '🔒' : '#' };
-  const peer = S.users[ch.members.find((id) => id !== S.me)];
-  return { name: peer?.name || '不明', peer };
+  const peers = ch.members.filter((id) => id !== S.me).map((id) => S.users[id]).filter(Boolean);
+  // peer は 1 対 1 の相手。グループ DM では peers だけが入る
+  return { name: peers.map((u) => u.name).join('、') || '不明', peers, peer: isGroupDm(ch) ? undefined : peers[0] };
 };
 
 // ---- トースト・通知 ----
@@ -100,7 +103,7 @@ function notify(m) {
     openChannel(ch.id);
     if (m.parentId) openThread(m.parentId);
   };
-  const item = { title: ch.type === 'dm' ? user.name : `${user.name}（${channelInfo(ch).name}）`, text: summary(m).slice(0, 120), user, open };
+  const item = { title: ch.type !== 'dm' ? `${user.name}（${channelInfo(ch).name}）` : isGroupDm(ch) ? `${user.name}（グループ DM）` : user.name, text: summary(m).slice(0, 120), user, open };
   if (muted()) return set({ missed: [...S.missed, { ...item, ts: m.ts }].slice(-50) });
   toast(item);
   if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
@@ -124,12 +127,14 @@ function showMissed() {
 // ---- ログイン ----
 let token = sessionStorage.getItem('vibe:token');
 
+const rememberMe = ({ name, avatar, color }) => saveKnown([{ token, name, avatar, color }, ...knownUsers().filter((k) => k.token !== token)]);
+
 function onLogin(data) {
   token = data.token;
   sessionStorage.setItem('vibe:token', token);
   const users = Object.fromEntries(data.users.map((u) => [u.id, u]));
   const mine = users[data.me];
-  saveKnown([{ token, name: mine.name, avatar: mine.avatar, color: mine.color }, ...knownUsers().filter((k) => k.token !== token)]);
+  rememberMe(mine);
   const channels = Object.fromEntries(data.channels.map((c) => [c.id, c]));
   const wanted = S.phase === 'ready' ? S.current : sessionStorage.getItem('vibe:channel');
   Object.assign(S, {
@@ -143,12 +148,15 @@ function onLogin(data) {
     flowLog: data.flowLog,
     spots: data.spots,
     messages: {},
+    threads: {},
+    expanded: Object.fromEntries(Object.entries(S.expanded).filter(([, cid]) => channels[cid])),
     uploads: {},
     viewers: {},
     current: channels[wanted] ? wanted : 'general',
   });
   showMissed(); // 切断中に集中モードの期限が来ていた場合
-  if (S.panel?.type === 'thread') loadThread(S.panel.id);
+  const open = { ...S.expanded, ...(S.panel?.type === 'thread' && { [S.panel.id]: S.panel.channelId }) };
+  for (const [rootId, cid] of Object.entries(open)) loadThread(rootId, cid);
   loadHistory(S.current);
   emit('active', { active: !idle });
   render();
@@ -196,17 +204,16 @@ const upsert = (list, m) => {
   if (i < 0) return [...list, m];
   return list.map((x) => (x.id === m.id ? m : x));
 };
-const visible = (m) => !m.deleted || m.thread;
 const isReading = (cid) => S.view === 'chat' && S.current === cid && document.visibilityState === 'visible' && document.hasFocus();
 
 function applyMessage(m, isNew) {
   if (m.parentId) {
     const list = S.threads[m.parentId];
-    if (list && (isNew || list.some((x) => x.id === m.id))) S.threads[m.parentId] = upsert(list, m).filter((x) => !x.deleted);
+    if (list && (isNew || list.some((x) => x.id === m.id))) S.threads[m.parentId] = upsert(list, m);
     return;
   }
   const box = S.messages[m.channelId];
-  if (box && (isNew || box.list.some((x) => x.id === m.id))) box.list = upsert(box.list, m).filter(visible);
+  if (box && (isNew || box.list.some((x) => x.id === m.id))) box.list = upsert(box.list, m);
 }
 
 const events = {
@@ -214,6 +221,7 @@ const events = {
     const before = S.users[user.id];
     S.users[user.id] = user;
     if (user.id !== S.me) return;
+    if (before?.name !== user.name) rememberMe(user);
     if (before?.flow?.mute && !user.flow?.mute && !showMissed()) toast({ title: '通知オンに戻りました', text: '通知オフ中に届いた通知はありません' });
   },
   'flow:log'({ entry }) {
@@ -226,6 +234,7 @@ const events = {
     delete S.channels[channelId];
     delete S.messages[channelId];
     delete S.unread[channelId];
+    for (const [id, cid] of Object.entries(S.expanded)) if (cid === channelId) delete S.expanded[id];
     if (S.current === channelId) openChannel('general');
   },
   message({ message: m, notify: shouldNotify, mention }) {
@@ -233,7 +242,7 @@ const events = {
     applyMessage(m, true);
     delete S.typing[`${m.channelId}:${m.parentId || ''}:${m.userId}`];
     if (!shouldNotify) return;
-    const threadOpen = S.panel?.type === 'thread' && S.panel.id === m.parentId;
+    const threadOpen = S.expanded[m.parentId] || (S.panel?.type === 'thread' && S.panel.id === m.parentId);
     if (isReading(m.channelId) && (!m.parentId || threadOpen)) return markRead(m.channelId);
     const u = S.unread[m.channelId] || { count: 0, mention: 0 };
     S.unread[m.channelId] = { count: u.count + 1, mention: u.mention + (mention ? 1 : 0) };
@@ -349,8 +358,8 @@ export async function loadOlder(cid) {
   box.hasMore = data.hasMore;
   render();
 }
-async function loadThread(rootId) {
-  const data = await call('thread', { channelId: S.panel?.channelId || S.current, rootId });
+async function loadThread(rootId, channelId) {
+  const data = await call('thread', { channelId, rootId });
   if (data) S.threads[rootId] = data;
   render();
 }
@@ -364,16 +373,29 @@ export function openChannel(cid) {
   if (S.messages[cid]) markRead(cid);
   else loadHistory(cid);
 }
-export async function openDm(userId) {
-  const ch = await call('dm', { userId });
-  if (!ch) return;
+export async function openDm(...userIds) {
+  const ch = await call('dm', { userIds });
+  if (!ch) return false;
   S.channels[ch.id] = ch;
   openChannel(ch.id);
+  return true;
 }
 export function openThread(rootId) {
   set({ panel: { type: 'thread', id: rootId, channelId: S.current } });
-  loadThread(rootId);
+  loadThread(rootId, S.current);
   if (S.unread[S.current]) markRead(S.current);
+}
+/** 一覧の中でスレッドを開閉する */
+export async function toggleThread(rootId, channelId) {
+  if (S.expanded[rootId]) {
+    delete S.expanded[rootId];
+    return render();
+  }
+  await loadThread(rootId, channelId); // 読み込んでから開き、高さが二段階で変わらないようにする
+  if (!S.threads[rootId]) return;
+  S.expanded[rootId] = channelId;
+  if (S.unread[channelId]) markRead(channelId);
+  render();
 }
 export const openDoc = (id) => set({ panel: { type: 'doc', id }, sidebar: false, modal: null });
 export async function createDoc(title, channelId, parentId) {

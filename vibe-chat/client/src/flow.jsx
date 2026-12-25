@@ -1,10 +1,11 @@
 // 拡張ステータス「フロー」: 設定モーダルとチームのフローボード
 import { useState } from 'preact/hooks';
 import { S, set, call, me, openChannel, openDm, openDoc, setFlow, channelInfo } from './store.js';
-import { Avatar, FlowChip, Modal, PRESENCE, flowTime, fmtTime, isIme, useTick } from './ui.jsx';
+import { Avatar, FlowChip, Modal, NameField, PRESENCE, flowTime, fmtTime, isIme, useTick } from './ui.jsx';
 import { Plaza } from './plaza.jsx';
 import { Icon } from './icons.jsx';
 import { FLOW_MODES, flowLabel } from '../../shared/flow.js';
+import { cleanName, nameError } from '../../shared/name.js';
 
 export function FlowModal({ mode: wanted }) {
   const cur = me().flow;
@@ -68,9 +69,25 @@ export function StatusModal() {
   const cur = me().status;
   const [emoji, setEmoji] = useState(cur?.emoji || '💬');
   const [text, setText] = useState(cur?.text || '');
-  const save = async (p) => (await call('status', p)) !== undefined && set({ modal: null });
+  const [name, setName] = useState(me().name);
+  const newName = cleanName(name);
+  const renamed = newName !== me().name;
+  const ok = !renamed || !nameError(newName); // 上限変更前からの長い名前でもステータスは変えられる
+  const save = async (status) => {
+    if (!ok) return;
+    if (renamed && (await call('rename', { name: newName })) === undefined) return;
+    if ((status.text || '') !== (cur?.text || '') || (status.emoji && status.emoji !== cur?.emoji)) {
+      if ((await call('status', status)) === undefined) return;
+    }
+    set({ modal: null });
+  };
+  const submit = () => save(text.trim() ? { emoji, text: text.trim() } : {});
+  const onEnter = (e) => e.key === 'Enter' && !isIme(e) && submit();
   return (
-    <Modal title="カスタムステータス">
+    <Modal title="プロフィール">
+      <NameField value={name} onInput={setName} onKeyDown={onEnter} />
+      <p class="note">変更すると、過去のメッセージにも新しい名前が表示されます。</p>
+      <h3>カスタムステータス</h3>
       <div class="emoji-row">
         {['💬', '🏠', '🚃', '🌴', '🤒', '🍱', '🔥', '🎧', '🚀', '😴'].map((e) => (
           <button key={e} class={emoji === e ? 'on' : ''} aria-pressed={emoji === e} onClick={() => setEmoji(e)}>{e}</button>
@@ -78,12 +95,12 @@ export function StatusModal() {
       </div>
       <label class="field">
         ひとこと
-        <input data-autofocus value={text} maxLength={60} placeholder="例: 今日は在宅です" onInput={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && !isIme(e) && text.trim() && save({ emoji, text })} />
+        <input data-autofocus value={text} maxLength={60} placeholder="例: 今日は在宅です" onInput={(e) => setText(e.target.value)} onKeyDown={onEnter} />
       </label>
       <footer>
-        {cur && <button class="btn" onClick={() => save({})}>クリア</button>}
+        {cur && <button class="btn" onClick={() => save({})}>ステータスをクリア</button>}
         <span class="grow" />
-        <button class="btn primary" disabled={!text.trim()} onClick={() => save({ emoji, text })}>保存</button>
+        <button class="btn primary" disabled={!ok} onClick={submit}>保存</button>
       </footer>
     </Modal>
   );

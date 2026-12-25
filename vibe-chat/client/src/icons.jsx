@@ -1,10 +1,10 @@
 import {
-  ArrowLeftRight, ArrowRight, Bell, BellOff, BookOpen, Download, File, FileText, Hash, Image, Inbox, Library, Lock, Menu,
-  MessageCircle, Moon, Music, Package, Paperclip, Pencil, Plus, Radio, SmilePlus, Sun, Trash2, Film, Waves, X, Dices, PartyPopper,
+  ArrowLeftRight, ArrowRight, Bell, BellOff, BookOpen, ChevronRight, Download, File, FileText, Hash, Image, Inbox, Library, Lock, Menu,
+  MessageCircle, Moon, Music, Package, Paperclip, Pencil, Plus, Radio, SmilePlus, Sun, Trash2, Film, Users, Waves, X, Dices, PartyPopper,
 } from 'lucide';
 
 const ICONS = {
-  swap: ArrowLeftRight, arrow: ArrowRight, bell: Bell, mute: BellOff, pdf: BookOpen, download: Download, text: File, doc: FileText, markdown: FileText,
+  swap: ArrowLeftRight, arrow: ArrowRight, chevron: ChevronRight, users: Users, bell: Bell, mute: BellOff, pdf: BookOpen, download: Download, text: File, doc: FileText, markdown: FileText,
   hash: Hash, image: Image, inbox: Inbox, shelf: Library, lock: Lock, menu: Menu, thread: MessageCircle, moon: Moon, audio: Music, other: Package,
   clip: Paperclip, edit: Pencil, plus: Plus, live: Radio, react: SmilePlus, sun: Sun, trash: Trash2, video: Film, flow: Waves, close: X, dice: Dices, party: PartyPopper,
 };

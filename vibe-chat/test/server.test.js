@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
+import { cleanName, countChars, nameError } from '../shared/name.js';
 import { zoneAt } from '../shared/plaza.js';
 import { createApp } from '../server/app.js';
 
@@ -229,4 +230,85 @@ test('広場: 移動は範囲内に収まり、フローを変えるとそのエ
   await b.req('ping');
   const got = b.events.filter((e) => e.t === 'cheer').length;
   assert.ok(got > 0 && got <= 45, `${got} 件届いた`);
+});
+
+test('名前は見た目の文字数で20文字まで。画面とサーバーで同じ数え方をする', async (t) => {
+  const app = await boot(t);
+  const family = '👨\u200d👩\u200d👧\u200d👦';
+  assert.equal(countChars(family), 1);
+  assert.equal(nameError(cleanName('か\u3099'.repeat(20))), null);
+  for (const [i, ch] of ['a', '漢', family].entries()) {
+    await assert.rejects(client(app, ch.repeat(21)), /20文字まで/);
+    const c = await client(app, ch.repeat(20));
+    assert.equal(c.users.find((u) => u.id === c.me).name, ch.repeat(20), `${i}`);
+  }
+  await assert.rejects(client(app, `a${'\u0301'.repeat(5000)}`), /20文字まで/);
+  await client(app, 'が');
+  await assert.rejects(client(app, 'か\u3099'), /すでに使われています/);
+});
+
+test('改名: 全員に届き、メンションの宛先は改名後も変わらず、空いた名前を使った人に移らない', async (t) => {
+  const app = await boot(t);
+  const [a, b] = [await client(app, 'Aki'), await client(app, 'Bon')];
+  await a.req('send', { channelId: 'general', text: '@Bon よろしく' });
+  await assert.rejects(b.req('rename', { name: 'aki' }), /すでに使われています/);
+  await assert.rejects(b.req('rename', { name: '  ' }), /入力してください/);
+  await assert.rejects(b.req('rename', { name: 'あ'.repeat(21) }), /20文字まで/);
+  await b.req('rename', { name: 'BON' }); // 自分の名前の表記変更はできる
+  await b.req('rename', { name: '盆' });
+  const ev = await a.wait((e) => e.t === 'user' && e.user.name === '盆');
+  assert.equal(ev.user.id, b.me);
+  const c = await client(app, 'Bon');
+  const { messages } = await c.req('history', { channelId: 'general' });
+  assert.deepEqual(messages[0].mentions, [['Bon', b.me]]);
+  await a.req('edit', { channelId: 'general', id: messages[0].id, text: '@Bon よろしくね' });
+  assert.deepEqual((await c.req('history', { channelId: 'general' })).messages[0].mentions, [['Bon', b.me]]);
+
+  // 宛先を記録していない以前のデータも、起動時に補われる
+  delete app.hub.db.messages.general[0].mentions;
+  app.hub.db.messages.general[0].text = '@盆 どうも';
+  await app.close();
+  const app2 = await boot(t, app.dir);
+  const b2 = await client(app2, null, b.token);
+  assert.equal(b2.users.find((u) => u.id === b.me).name, '盆');
+  assert.deepEqual((await b2.req('history', { channelId: 'general' })).messages[0].mentions, [['盆', b.me]]);
+});
+
+test('グループ DM は3人まで。1対1の DM とは別の会話で、部外者には見えない', async (t) => {
+  const app = await boot(t);
+  const [a, b, c, d] = [await client(app, 'Aki'), await client(app, 'Bon'), await client(app, 'Chi'), await client(app, 'Dai')];
+  const one = await a.req('dm', { userId: b.me });
+  assert.equal((await b.req('dm', { userIds: [a.me] })).id, one.id);
+  const group = await a.req('dm', { userIds: [b.me, c.me] });
+  assert.notEqual(group.id, one.id);
+  assert.equal(group.members.length, 3);
+  assert.equal((await c.req('dm', { userIds: [a.me, b.me, b.me] })).id, group.id);
+  await assert.rejects(a.req('dm', { userIds: [b.me, c.me, d.me] }), /3人まで/);
+  for (const userIds of [[], [a.me], [a.me, b.me], ['toString'], [[b.me]]]) await assert.rejects(a.req('dm', { userIds }), /相手が見つかりません/);
+  await a.req('send', { channelId: group.id, text: '三人の内緒' });
+  await a.req('send', { channelId: one.id, text: '二人の内緒' });
+  for (const x of [b, c]) assert.equal((await x.wait((e) => e.t === 'message' && e.message.channelId === group.id)).mention, true);
+  await assert.rejects(d.req('history', { channelId: group.id }), /見つかりません/);
+  await assert.rejects(c.req('history', { channelId: one.id }), /見つかりません/);
+  assert.equal(JSON.stringify(d.events).includes('内緒'), false);
+  assert.equal(JSON.stringify(c.events).includes('二人の内緒'), false);
+});
+
+test('削除したメッセージと返信は本文なしで残り、返信件数には数えない', async (t) => {
+  const app = await boot(t);
+  const a = await client(app, 'Aki');
+  await a.req('send', { channelId: 'general', text: '親' });
+  const get = async () => (await a.req('history', { channelId: 'general' })).messages[0];
+  const { id } = await get();
+  for (const text of ['返信1', '返信2']) await a.req('send', { channelId: 'general', parentId: id, text });
+  const replies = () => a.req('thread', { channelId: 'general', rootId: id });
+  await a.req('delete', { channelId: 'general', id: (await replies())[0].id });
+  assert.deepEqual((await replies()).map((m) => [!!m.deleted, m.text]), [[true, ''], [false, '返信2']]);
+  assert.equal((await get()).thread.count, 1);
+  await a.req('send', { channelId: 'random', text: '消す' });
+  const lone = (await a.req('history', { channelId: 'random' })).messages[0];
+  await a.req('delete', { channelId: 'random', id: lone.id });
+  const [gone] = (await a.req('history', { channelId: 'random' })).messages;
+  assert.deepEqual([gone.deleted, gone.text], [true, '']);
+  await assert.rejects(a.req('edit', { channelId: 'random', id: lone.id, text: 'x' }), /自分のメッセージ/);
 });
